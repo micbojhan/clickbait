@@ -4,7 +4,7 @@ const toggle = document.getElementById("toggle");
 
 let tab;
 let origin;
-let scriptId;
+let disabledKey;
 let enabled = false;
 
 function showState() {
@@ -38,62 +38,51 @@ async function initialize() {
   }
 
   origin = `https://${url.hostname}/*`;
-  const declaredHosts = chrome.runtime.getManifest().optional_host_permissions || [];
-  if (!declaredHosts.includes(origin) && !declaredHosts.includes(`https://*.${domain}/*`)) {
-    status.textContent = "Tilladelsen mangler. Genindlæs udvidelsen på chrome://extensions og genindlæs siden.";
+  const manifest = chrome.runtime.getManifest();
+  const declaredHosts = manifest.host_permissions || [];
+  if (!chrome.storage?.local || (!declaredHosts.includes(origin) && !declaredHosts.includes(`https://*.${domain}/*`))) {
+    status.textContent = "Udvidelsen er ikke genindlæst korrekt. Genindlæs den på chrome://extensions og genindlæs siden.";
     toggle.textContent = "Ikke tilgængelig";
     return;
   }
-  scriptId = `site-${url.hostname}`;
-  const scripts = await chrome.scripting.getRegisteredContentScripts({ ids: [scriptId] });
-  enabled = scripts.length > 0;
+  if (!await chrome.permissions.contains({ origins: [origin] })) {
+    status.textContent = "Tillad adgang til dette website i Chromes indstillinger for udvidelsen.";
+    toggle.textContent = "Ikke tilgængelig";
+    return;
+  }
+  disabledKey = `disabled:${url.hostname}`;
+  const settings = await chrome.storage.local.get(disabledKey);
+  enabled = !settings[disabledKey];
   showState();
 }
 
 toggle.addEventListener("click", async () => {
   toggle.disabled = true;
   try {
-    if (!enabled) {
-      const granted = await chrome.permissions.request({ origins: [origin] });
-      if (!granted) {
-        status.textContent = "Tilladelse blev ikke givet.";
-        toggle.disabled = false;
-        return;
-      }
-      try {
-        await chrome.scripting.registerContentScripts([{
-          id: scriptId,
-          matches: [origin],
-          js: ["content.js"],
-          runAt: "document_idle",
-          persistAcrossSessions: true
-        }]);
-      } catch (error) {
-        await chrome.permissions.remove({ origins: [origin] });
-        throw error;
-      }
-      enabled = true;
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+    if (enabled) {
+      await chrome.storage.local.set({ [disabledKey]: true });
     } else {
-      await chrome.scripting.unregisterContentScripts({ ids: [scriptId] });
-      enabled = false;
-      const openTabs = await chrome.tabs.query({ url: origin });
-      const results = await Promise.allSettled(openTabs.filter((openTab) => openTab.id !== undefined).map(async (openTab) => {
+      await chrome.storage.local.remove(disabledKey);
+    }
+    enabled = !enabled;
+    const openTabs = await chrome.tabs.query({ url: origin });
+    const results = await Promise.allSettled(openTabs.filter((openTab) => openTab.id !== undefined).map(async (openTab) => {
+      const target = { tabId: openTab.id };
+      if (enabled) {
+        await chrome.scripting.executeScript({ target, files: ["content.js"] });
+      } else {
         await chrome.scripting.executeScript({
-          target: { tabId: openTab.id },
-          func: () => {
-            globalThis.__bagOverskriften?.stop?.();
-          }
+          target,
+          func: () => globalThis.__bagOverskriften?.stop?.()
         });
-      }));
-      await chrome.permissions.remove({ origins: [origin] });
-      const failed = results.filter((result) => result.status === "rejected");
-      if (failed.length) {
-        console.error("Kunne ikke gendanne alle faner:", failed.map((result) => result.reason));
-        showState();
-        status.textContent = "Slået fra, men nogle faner kunne ikke gendannes. Genindlæs dem.";
-        return;
       }
+    }));
+    const failed = results.filter((result) => result.status === "rejected");
+    if (failed.length) {
+      console.error("Kunne ikke opdatere alle faner:", failed.map((result) => result.reason));
+      showState();
+      status.textContent = "Indstillingen er gemt, men nogle faner kunne ikke opdateres. Genindlæs dem.";
+      return;
     }
     showState();
   } catch (error) {

@@ -6,7 +6,7 @@ const { join } = require("node:path");
 
 const source = readFileSync(join(__dirname, "..", "content.js"), "utf8");
 
-function setup(fetch, origin = "https://ekstrabladet.dk/") {
+function setup(fetch, origin = "https://ekstrabladet.dk/", settingsGet = async () => ({})) {
   let visibility;
   let mutation;
   const links = [];
@@ -56,6 +56,10 @@ function setup(fetch, origin = "https://ekstrabladet.dk/") {
   class FakeDOMParser {
     parseFromString(html) {
       return {
+        querySelectorAll(selector) {
+          if (selector !== 'script[type="application/ld+json"]') return [];
+          return [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((match) => ({ textContent: match[1] }));
+        },
         querySelector(selector) {
           const [, attribute, expected] = selector.match(/meta\[(\w+)="([^"]+)"\]/);
           const tags = html.match(/<meta\b[^>]*>/gi) || [];
@@ -102,12 +106,29 @@ function setup(fetch, origin = "https://ekstrabladet.dk/") {
     location: new URL(origin),
     document, Node: { ELEMENT_NODE: 1, DOCUMENT_NODE: 9 },
     IntersectionObserver, MutationObserver, DOMParser: FakeDOMParser,
-    URL, AbortController, setTimeout, clearTimeout, fetch,
-    console: { debug(...args) { diagnostics.push(args); } }
+    URL, AbortController, setTimeout, clearTimeout,
+    crypto: { randomUUID: () => "test-session" },
+    chrome: {
+      storage: { local: { get: settingsGet } },
+      runtime: { async sendMessage(message) {
+        if (message.type === "cancel") return { cancelled: true };
+        if (message.type === "cache-metadata") return { saved: true };
+        try {
+          const response = await fetch(message.url);
+          if (response.type === "opaqueredirect") return { failure: "Artiklen er flyttet" };
+          if (!response.ok) return { failure: "Metadata kunne ikke hentes" };
+          return { html: await response.text() };
+        } catch (error) {
+          diagnostics.push([error]);
+          return { failure: "Metadata kunne ikke hentes" };
+        }
+      } }
+    },
+    console: { debug(...args) { diagnostics.push(args); }, error(...args) { diagnostics.push(args); } }
   };
   return {
     addLink,
-    start() { runInNewContext(source, context); },
+    async start() { runInNewContext(source, context); await new Promise(setImmediate); },
     visible(link) { visibility([{ target: link, isIntersecting: true }]); },
     changed(link) { mutation([{ type: "attributes", target: link }]); },
     stop() { context.__bagOverskriften.stop(); },
@@ -121,13 +142,11 @@ function text(link, name) {
 }
 
 test("keeps the original and replaces the URL fallback with article metadata", async () => {
-  let options;
-  const env = setup(async (url, requestOptions) => {
-    options = requestOptions;
+  const env = setup(async () => {
     return { ok: true, text: async () => '<head><meta property="og:title" content="Politi undersøger forhold"><meta name="description" content="Hændelse i Nysted"></head>' };
   });
   const link = env.addLink("/krimi/politi-undersoeger-forhold/12345");
-  env.start();
+  await env.start();
   assert.equal(link.original, "Den originale overskrift");
   assert.equal(text(link, "title"), "Politi undersoeger forhold");
   env.visible(link);
@@ -135,8 +154,6 @@ test("keeps the original and replaces the URL fallback with article metadata", a
   assert.equal(text(link, "title"), "Politi undersøger forhold");
   assert.equal(text(link, "description"), "Hændelse i Nysted");
   assert.equal(text(link, "label"), "Fra artiklens metadata");
-  assert.equal(options.credentials, "omit");
-  assert.equal(options.redirect, "manual");
   env.stop();
   assert.equal(link.original, "Den originale overskrift");
   assert.equal(link.hasAttribute("data-bag-overskriften"), false);
@@ -147,7 +164,7 @@ test("failed requests keep the URL fallback; unrelated links are ignored", async
   const env = setup(async () => { throw new Error("offline"); });
   const link = env.addLink("/krimi/en-historie/12345");
   const external = env.addLink("https://other.example/en-historie/12345");
-  env.start();
+  await env.start();
   env.visible(link);
   await new Promise(setImmediate);
   assert.equal(text(link, "title"), "En historie");
@@ -156,10 +173,10 @@ test("failed requests keep the URL fallback; unrelated links are ignored", async
   assert.equal(external.hasAttribute("data-bag-overskriften"), false);
 });
 
-test("redirects are not followed and the URL fallback explains why", async () => {
+test("unresolved redirects use the URL fallback and explain why", async () => {
   const env = setup(async () => ({ type: "opaqueredirect", status: 0, ok: false }));
   const link = env.addLink("/krimi/gammel-artikel/12345");
-  env.start();
+  await env.start();
   env.visible(link);
   await new Promise(setImmediate);
   assert.equal(text(link, "title"), "Gammel artikel");
@@ -168,14 +185,82 @@ test("redirects are not followed and the URL fallback explains why", async () =>
   env.stop();
 });
 
+test("uses article JSON-LD and identifies mixed metadata sources", async () => {
+  const env = setup(async () => ({
+    ok: true,
+    text: async () => `<head><meta property="og:title" content="Avisens titel">
+      <script type="application/ld+json">invalid</script></head><body>
+      <script type="application/ld+json">{"@graph":[{"@type":"WebSite"},{"@type":"NewsArticle","headline":"Struktureret titel","description":"Struktureret beskrivelse"}]}</script></body>`
+  }));
+  const link = env.addLink("/krimi/en-historie/12345");
+  await env.start();
+  env.visible(link);
+  await new Promise(setImmediate);
+  assert.equal(text(link, "title"), "Avisens titel");
+  assert.equal(text(link, "description"), "Struktureret beskrivelse");
+  assert.equal(text(link, "label"), "Fra artiklens metadata og strukturerede data");
+});
+
+test("shows distinct structured headline, author and publication date without duplicating the title", async () => {
+  const env = setup(async () => ({
+    ok: true,
+    text: async () => `<head><meta property="og:title" content="Modigt, TV 2">
+      <meta name="description" content="Et surpriseparty">
+      <script type="application/ld+json">{"@type":"NewsArticle","headline":"Modigt, TV 2: Tager røven på ny Rasmus",
+      "author":[{"@type":"Person","name":"Pernille Christensen"}],"datePublished":"2026-12-16T20:32:20Z"}</script></head>`
+  }));
+  const link = env.addLink("/underholdning/modigt-tv-2/12345");
+  await env.start();
+  env.visible(link);
+  await new Promise(setImmediate);
+  assert.equal(text(link, "title"), "Modigt, TV 2");
+  assert.equal(text(link, "article-title"), "Artiklens overskrift: Modigt, TV 2: Tager røven på ny Rasmus");
+  assert.equal(text(link, "description"), "Et surpriseparty");
+  assert.match(text(link, "byline"), /^Af Pernille Christensen · Udgivet /);
+  assert.equal(text(link, "label"), "Fra artiklens metadata og strukturerede data");
+  env.stop();
+});
+
+test("does not repeat an identical structured headline or show invalid dates", async () => {
+  const env = setup(async () => ({
+    ok: true,
+    text: async () => `<head><meta property="og:title" content="Samme titel">
+      <script type="application/ld+json">{"@type":"NewsArticle","headline":"Samme titel","datePublished":"ukendt"}</script></head>`
+  }));
+  const link = env.addLink("/nyheder/samme-titel/12345");
+  await env.start();
+  env.visible(link);
+  await new Promise(setImmediate);
+  assert.equal(text(link, "article-title"), "");
+  assert.equal(text(link, "byline"), "");
+  env.stop();
+});
+
+test("clearly attributes a fallback title when metadata only contains a description", async () => {
+  const env = setup(async () => ({ ok: true, text: async () => '<head><meta name="description" content="En beskrivelse"></head>' }));
+  const link = env.addLink("/krimi/en-historie/12345");
+  await env.start();
+  env.visible(link);
+  await new Promise(setImmediate);
+  assert.equal(text(link, "title"), "En historie");
+  assert.equal(text(link, "label"), "Fra artiklens metadata – titel fra linket");
+});
+
+test("disabled sites do not modify articles", async () => {
+  const env = setup(() => { throw new Error("unexpected request"); }, "https://ekstrabladet.dk/", async () => ({ "disabled:ekstrabladet.dk": true }));
+  const link = env.addLink("/krimi/en-historie/12345");
+  await env.start();
+  assert.equal(link.hasAttribute("data-bag-overskriften"), false);
+});
+
 test("a failed request without a usable slug still shows a failure", async () => {
   const env = setup(async () => ({ ok: false, status: 503 }));
   const link = env.addLink("/nyheder/article12345.ece");
-  env.start();
+  await env.start();
   env.visible(link);
   await new Promise(setImmediate);
   assert.equal(text(link, "label"), "Metadata kunne ikke hentes");
-  assert.equal(env.diagnostics.length, 1);
+  assert.equal(env.diagnostics.length, 0);
   env.stop();
   assert.equal(text(link, "label"), undefined);
 });
@@ -184,7 +269,7 @@ test("late metadata for an old link cannot overwrite a changed link", async () =
   let resolve;
   const env = setup(() => new Promise((done) => { resolve = done; }));
   const link = env.addLink("/krimi/foerste-historie/12345");
-  env.start();
+  await env.start();
   env.visible(link);
   link.setAttribute("href", "/krimi/anden-historie/12346");
   env.changed(link);
@@ -205,7 +290,7 @@ test("Berlingske article cards use metadata and preserve the original headline",
   const link = env.addLink("/internationalt/en-vigtig-historie");
   const otherHost = env.addLink("https://ekstrabladet.dk/nyheder/anden-historie/12345");
   const category = env.addLink("/internationalt");
-  env.start();
+  await env.start();
   assert.equal(text(link, "title"), "En vigtig historie");
   assert.equal(otherHost.hasAttribute("data-bag-overskriften"), false);
   assert.equal(category.hasAttribute("data-bag-overskriften"), false);
@@ -237,7 +322,7 @@ test("newspaper article links use metadata, fall back to their slug and clean up
     const link = env.addLink(href);
     link.setAttribute("aria-label", "Oprindelig overskrift");
     link.setAttribute("aria-describedby", "eksisterende");
-    env.start();
+    await env.start();
     assert.equal(text(link, "title"), fallback, origin);
     assert.match(link.getAttribute("aria-describedby"), /^eksisterende bag-overskriften-info-/);
     env.visible(link);
@@ -251,12 +336,12 @@ test("newspaper article links use metadata, fall back to their slug and clean up
   }
 });
 
-test("TV 2 article links cannot fetch from unrelated websites or undated pages", () => {
+test("TV 2 article links cannot fetch from unrelated websites or undated pages", async () => {
   const env = setup(() => { throw new Error("unexpected request"); }, "https://tv2.dk/");
   const external = env.addLink("https://tv2.dk.example.com/2026-12-16-ekstern-artikel");
   const wrongOrigin = env.addLink("https://example.com/2026-12-16-ekstern-artikel");
   const navigation = env.addLink("https://nyheder.tv2.dk/udland");
-  env.start();
+  await env.start();
   for (const link of [external, wrongOrigin, navigation]) {
     assert.equal(link.hasAttribute("data-bag-overskriften"), false);
   }
