@@ -1,0 +1,72 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #17212b;
+  background: #f7f5ef;
+}
+
+body {
+  width: 310px;
+  margin: 0;
+}
+
+main {
+  padding: 22px;
+}
+
+.eyebrow, .site-label {
+  color: #52635f;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .12em;
+}
+
+h1 {
+  margin: 7px 0;
+  font-size: 24px;
+  letter-spacing: -.04em;
+}
+
+p {
+  color: #52605f;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.site {
+  display: grid;
+  gap: 5px;
+  margin: 20px 0 14px;
+  padding: 14px;
+  border: 1px solid #dae2d9;
+  border-radius: 10px;
+  background: #fff;
+}
+
+#status {
+  color: #52605f;
+  font-size: 12px;
+}
+
+button {
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #195e4d;
+  color: white;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+button:disabled {
+  background: #a7b3ad;
+  cursor: default;
+}
+
+.note {
+  margin-bottom: 0;
+  font-size: 11px;
+}

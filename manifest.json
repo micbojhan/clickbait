@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Bag overskriften",
+  "version": "1.0.0",
+  "description": "Vis artiklernes metadata under overskrifterne på udvalgte nyhedssider.",
+  "permissions": ["activeTab", "scripting"],
+  "optional_host_permissions": [
+    "https://*.ekstrabladet.dk/*",
+    "https://*.berlingske.dk/*",
+    "https://*.bt.dk/*",
+    "https://*.dr.dk/*",
+    "https://*.tv2.dk/*",
+    "https://*.politiken.dk/*",
+    "https://*.jyllands-posten.dk/*",
+    "https://*.weekendavisen.dk/*"
+  ],
+  "action": {
+    "default_title": "Bag overskriften",
+    "default_popup": "popup.html"
+  }
+}
